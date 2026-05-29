@@ -1,0 +1,14 @@
+.venv/
+.env
+uploads/
+logs/
+__pycache__/
+*.pyc
+*.db
+data
+chroma_db/
+node_modules/
+dist
+*.sqlite3
+.DS_Store
+*.log
