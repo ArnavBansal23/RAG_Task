@@ -954,3 +954,78 @@ a {
     width: min(100vw, 360px);
   }
 }
+
+
+/* ============================================================
+   APPEND THESE RULES TO YOUR EXISTING styles.css
+   They cover the new IndexedFileList and source-page label.
+   ============================================================ */
+
+/* ── Indexed file list (sidebar) ─────────────────────────── */
+
+.indexed-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.75rem;
+}
+
+.indexed-file-list__label {
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.5;
+  margin-bottom: 0.25rem;
+  padding: 0 0.25rem;
+}
+
+.indexed-file-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 6px;
+  background: var(--surface-2, rgba(255 255 255 / 0.04));
+  font-size: 0.78rem;
+  min-width: 0; /* allow text truncation */
+}
+
+.indexed-file-item svg {
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.indexed-file-item__name {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+
+.indexed-file-item__chunks {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  opacity: 0.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.indexed-file-item__remove {
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.15s;
+  color: var(--color-error, #f87171);
+}
+
+.indexed-file-item:hover .indexed-file-item__remove {
+  opacity: 1;
+}
+
+/* ── Source panel page label ─────────────────────────────── */
+
+.source-page-label {
+  font-size: 0.72rem;
+  opacity: 0.55;
+  margin: 0.15rem 0 0.35rem;
+}

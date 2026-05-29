@@ -1,3 +1,4 @@
+// main.jsx
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -22,6 +23,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UserCircle2,
   Upload,
   UserRound,
@@ -33,68 +35,51 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000
 
 function App() {
   const [sessionId, setSessionId] = React.useState('');
-  const [selectedFile, setSelectedFile] = React.useState(null);
-  const [uploadState, setUploadState] = React.useState({
-    status: 'idle',
-    message: 'Upload a PDF to begin.',
-    filename: '',
-    chunks: 0,
-  });
+  const [selectedFiles, setSelectedFiles] = React.useState([]);
+  const [indexedFiles, setIndexedFiles] = React.useState([]);
+  const [isUploading, setIsUploading] = React.useState(false);
+  const [uploadError, setUploadError] = React.useState('');
+
   const [messages, setMessages] = React.useState([createGreetingMessage()]);
   const [input, setInput] = React.useState('');
-  
-  const [isUploading, setIsUploading] = React.useState(false);
   const [isSending, setIsSending] = React.useState(false);
   const [apiError, setApiError] = React.useState('');
   const [isSourcePanelOpen, setIsSourcePanelOpen] = React.useState(false);
+
   const messagesContainerRef = React.useRef(null);
   const shouldAutoScrollRef = React.useRef(true);
+  const fileInputRef = React.useRef(null);
 
   React.useEffect(() => {
     createSession();
+    fetchIndexedFiles();
   }, []);
 
   React.useEffect(() => {
     const container = messagesContainerRef.current;
-
-    if (!container) {
-      return;
-    }
-
-    const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 100;
-
+    if (!container) return;
+    const isNearBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight <= 100;
     if (shouldAutoScrollRef.current || isNearBottom) {
-      container.scrollTo({
-        top: container.scrollHeight,
-        behavior: 'auto',
-      });
+      container.scrollTo({ top: container.scrollHeight, behavior: 'auto' });
       shouldAutoScrollRef.current = true;
     }
   }, [messages, isSending]);
 
   function handleMessagesScroll(event) {
-    const container = event.currentTarget;
-    shouldAutoScrollRef.current = container.scrollHeight - container.scrollTop - container.clientHeight <= 100;
+    const c = event.currentTarget;
+    shouldAutoScrollRef.current =
+      c.scrollHeight - c.scrollTop - c.clientHeight <= 100;
   }
 
   async function createSession() {
     setApiError('');
-
     try {
-      const response = await fetch(`${API_BASE_URL}/session`, {
-        method: 'POST',
-      });
+      const response = await fetch(`${API_BASE_URL}/session`, { method: 'POST' });
       const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Unable to create session');
-      }
-
+      if (!response.ok) throw new Error(data.error || 'Unable to create session');
       setSessionId(data.session_id);
-
-      if (data.greeting) {
-        setMessages([createGreetingMessage(data.greeting)]);
-      }
+      if (data.greeting) setMessages([createGreetingMessage(data.greeting)]);
     } catch (error) {
       setApiError(error.message);
     }
@@ -107,78 +92,81 @@ function App() {
     createSession();
   }
 
-  async function uploadPdf(event) {
-    event.preventDefault();
+  async function fetchIndexedFiles() {
+    try {
+      const response = await fetch(`${API_BASE_URL}/documents`);
+      const data = await response.json();
+      if (response.ok) setIndexedFiles(data.indexed_files || []);
+    } catch {
+      // non-fatal
+    }
+  }
 
-    if (!selectedFile) {
-      setUploadState({
-        status: 'error',
-        message: 'Choose a PDF before uploading.',
-        filename: '',
-        chunks: 0,
-      });
+  async function handleFileInputChange(event) {
+    const files = Array.from(event.target.files || []);
+    setSelectedFiles(files);
+    setUploadError('');
+  }
+
+  async function uploadFiles(event) {
+    event.preventDefault();
+    if (selectedFiles.length === 0) {
+      setUploadError('Choose at least one PDF before uploading.');
       return;
     }
 
-    const formData = new FormData();
-    formData.append('file', selectedFile);
-
     setIsUploading(true);
-    setApiError('');
-    setUploadState({
-      status: 'loading',
-      message: 'Processing PDF and building ChromaDB index...',
-      filename: selectedFile.name,
-      chunks: 0,
-    });
+    setUploadError('');
+    let lastIndexedFiles = indexedFiles;
 
-    try {
-      const response = await fetch(`${API_BASE_URL}/upload`, {
-        method: 'POST',
-        body: formData,
-      });
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Upload failed');
+    for (const file of selectedFiles) {
+      const formData = new FormData();
+      formData.append('file', file);
+      try {
+        const response = await fetch(`${API_BASE_URL}/upload`, {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || 'Upload failed');
+        lastIndexedFiles = data.indexed_files || lastIndexedFiles;
+      } catch (error) {
+        setUploadError(`Failed to upload "${file.name}": ${error.message}`);
+        setIsUploading(false);
+        await fetchIndexedFiles();
+        return;
       }
+    }
 
-      setUploadState({
-        status: 'success',
-        message: data.message,
-        filename: data.filename,
-        chunks: data.total_chunks,
-      });
-      setMessages([createGreetingMessage()]);
-      setIsSourcePanelOpen(false);
+    setIndexedFiles(lastIndexedFiles);
+    setSelectedFiles([]);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    setIsUploading(false);
+  }
+
+  async function removeFile(filename) {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/documents/${encodeURIComponent(filename)}`,
+        { method: 'DELETE' },
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || data.error || 'Delete failed');
+      setIndexedFiles(data.indexed_files || []);
     } catch (error) {
-      setUploadState({
-        status: 'error',
-        message: error.message,
-        filename: selectedFile.name,
-        chunks: 0,
-      });
-    } finally {
-      setIsUploading(false);
+      setApiError(error.message);
     }
   }
 
   async function sendMessage(event) {
     event.preventDefault();
-
     const question = input.trim();
+    if (!question || isSending) return;
 
-    if (!question || isSending) {
-      return;
-    }
-
-    const userMessage = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content: question,
-    };
-
-    setMessages((current) => [...current, userMessage]);
+    setMessages((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), role: 'user', content: question },
+    ]);
     setInput('');
     setIsSending(true);
     setApiError('');
@@ -186,26 +174,17 @@ function App() {
     try {
       const response = await fetch(`${API_BASE_URL}/chat`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          session_id: sessionId,
-          message: question,
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, message: question }),
       });
       const data = await response.json();
-
-      if (!response.ok) {
+      if (!response.ok)
         throw new Error(data.details || data.error || 'Chat request failed');
-      }
 
-      if (!sessionId) {
-        setSessionId(data.session_id);
-      }
+      if (!sessionId) setSessionId(data.session_id);
 
-      setMessages((current) => [
-        ...current,
+      setMessages((prev) => [
+        ...prev,
         {
           id: crypto.randomUUID(),
           role: 'assistant',
@@ -214,37 +193,42 @@ function App() {
         },
       ]);
     } catch (error) {
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: error.message,
-          isError: true,
-        },
+      setMessages((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), role: 'assistant', content: error.message, isError: true },
       ]);
     } finally {
       setIsSending(false);
     }
   }
 
-  const canChat = uploadState.status === 'success';
-  const latestAssistantMessage = [...messages].reverse().find(
-    (message) => message.role === 'assistant' && !message.isError && !message.isGreeting,
-  );
-  const sourceFilename = uploadState.filename || selectedFile?.name || 'Uploaded document.pdf';
+  const canChat = indexedFiles.length > 0;
+
+  const latestAssistantMessage = [...messages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && !m.isError && !m.isGreeting);
+
+  const headerTitle =
+    indexedFiles.length === 0
+      ? 'Document Intelligence Workspace'
+      : indexedFiles.length === 1
+      ? indexedFiles[0].filename
+      : `${indexedFiles.length} documents indexed`;
 
   return (
     <main className="app-shell">
       <Sidebar
         apiError={apiError}
+        fileInputRef={fileInputRef}
+        indexedFiles={indexedFiles}
         isUploading={isUploading}
+        onFileChange={handleFileInputChange}
         onNewChat={startNewChat}
-        onUpload={uploadPdf}
-        selectedFile={selectedFile}
+        onRemoveFile={removeFile}
+        onUpload={uploadFiles}
+        selectedFiles={selectedFiles}
         sessionId={sessionId}
-        setSelectedFile={setSelectedFile}
-        uploadState={uploadState}
+        uploadError={uploadError}
       />
 
       <section className="chat-panel">
@@ -254,12 +238,12 @@ function App() {
               <Sparkles size={14} />
               Active Session
             </span>
-            <h2>{canChat ? sourceFilename : 'Document Intelligence Workspace'}</h2>
+            <h2>{headerTitle}</h2>
           </div>
           <div className="header-actions">
             <div className={canChat ? 'ready-pill' : 'idle-pill'}>
               {canChat ? <CheckCircle2 size={16} /> : <Clock3 size={16} />}
-              <span>{canChat ? 'Indexed' : 'Waiting'}</span>
+              <span>{canChat ? `${indexedFiles.length} indexed` : 'Waiting'}</span>
             </div>
             <button className="icon-button" type="button" aria-label="Search">
               <Search size={18} />
@@ -275,24 +259,30 @@ function App() {
           </div>
         </div>
 
-        <div className="messages" ref={messagesContainerRef} onScroll={handleMessagesScroll}>
+        <div
+          className="messages"
+          ref={messagesContainerRef}
+          onScroll={handleMessagesScroll}
+        >
           {messages.length === 0 ? (
             <div className="empty-state">
               <BrainCircuit size={38} />
               <h3>No questions yet</h3>
-              <p>Upload a PDF, then ask for summaries, definitions, page-specific facts, or follow-up analysis.</p>
+              <p>
+                Upload one or more PDFs, then ask for summaries, definitions,
+                page-specific facts, or cross-document analysis.
+              </p>
             </div>
           ) : (
             messages.map((message) => (
               <MessageBubble
                 key={message.id}
-                filename={sourceFilename}
+                indexedFiles={indexedFiles}
                 message={message}
                 onOpenSources={() => setIsSourcePanelOpen(true)}
               />
             ))
           )}
-
           {isSending ? (
             <div className="message assistant">
               <div className="avatar">
@@ -311,39 +301,58 @@ function App() {
             <Paperclip size={19} />
             <input
               value={input}
-              onChange={(event) => setInput(event.target.value)}
+              onChange={(e) => setInput(e.target.value)}
               disabled={!canChat || isSending}
-              placeholder={canChat ? 'Ask a question about the uploaded PDF...' : 'Upload a PDF first'}
+              placeholder={
+                canChat
+                  ? 'Ask a question about the uploaded PDFs...'
+                  : 'Upload at least one PDF first'
+              }
             />
-            <button disabled={!canChat || isSending || !input.trim()} type="submit" aria-label="Send message">
+            <button
+              disabled={!canChat || isSending || !input.trim()}
+              type="submit"
+              aria-label="Send message"
+            >
               {isSending ? <Loader2 className="spin" size={19} /> : <Send size={19} />}
             </button>
           </form>
-          <p className="disclaimer">Responses are grounded in retrieved document context and may need verification for critical use.</p>
+          <p className="disclaimer">
+            Responses are grounded in retrieved document context and may need
+            verification for critical use.
+          </p>
         </div>
       </section>
 
       <SourcePanel
-        filename={sourceFilename}
+        indexedFiles={indexedFiles}
         isOpen={isSourcePanelOpen}
         latestMessage={latestAssistantMessage}
         onClose={() => setIsSourcePanelOpen(false)}
-        uploadState={uploadState}
       />
     </main>
   );
 }
 
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
 function Sidebar({
   apiError,
+  fileInputRef,
+  indexedFiles,
   isUploading,
+  onFileChange,
   onNewChat,
+  onRemoveFile,
   onUpload,
-  selectedFile,
+  selectedFiles,
   sessionId,
-  setSelectedFile,
-  uploadState,
+  uploadError,
 }) {
+  const totalChunks = indexedFiles.reduce((sum, f) => sum + (f.chunk_count || 0), 0);
+
   return (
     <section className="sidebar">
       <div className="brand">
@@ -388,23 +397,49 @@ function Sidebar({
 
         <label className="file-drop">
           <input
+            ref={fileInputRef}
             type="file"
             accept="application/pdf"
-            onChange={(event) => setSelectedFile(event.target.files?.[0] || null)}
+            multiple
+            onChange={onFileChange}
           />
           <FileText size={24} />
-          <span>{selectedFile ? selectedFile.name : 'Choose a PDF file'}</span>
+          <span>
+            {selectedFiles.length === 0
+              ? 'Choose PDF file(s)'
+              : selectedFiles.length === 1
+              ? selectedFiles[0].name
+              : `${selectedFiles.length} files selected`}
+          </span>
         </label>
 
         <button className="primary-button" disabled={isUploading} type="submit">
           {isUploading ? <Loader2 className="spin" size={18} /> : <Upload size={18} />}
-          <span>{isUploading ? 'Processing' : 'Upload PDF'}</span>
+          <span>{isUploading ? 'Processing…' : 'Upload PDF(s)'}</span>
         </button>
+
+        {uploadError ? (
+          <div className="error-card" style={{ marginTop: '0.5rem' }}>
+            <AlertCircle size={16} />
+            <span>{uploadError}</span>
+          </div>
+        ) : null}
       </form>
 
-      
+      <IndexedFileList files={indexedFiles} onRemove={onRemoveFile} />
 
-      <StatusCard uploadState={uploadState} />
+      <div className="status-card success" style={{ display: indexedFiles.length ? undefined : 'none' }}>
+        <div className="status-title">
+          <CheckCircle2 size={18} />
+          <span>{indexedFiles.length} document(s) indexed</span>
+        </div>
+        <div className="stats-grid">
+          <div>
+            <strong>{totalChunks || '-'}</strong>
+            <span>Total Chunks</span>
+          </div>
+        </div>
+      </div>
 
       <div className="meta-card">
         <div className="meta-row">
@@ -444,32 +479,42 @@ function Sidebar({
   );
 }
 
-function StatusCard({ uploadState }) {
-  const icon = {
-    idle: <Clock3 size={18} />,
-    loading: <Loader2 className="spin" size={18} />,
-    success: <CheckCircle2 size={18} />,
-    error: <AlertCircle size={18} />,
-  }[uploadState.status];
+// ---------------------------------------------------------------------------
+// IndexedFileList
+// ---------------------------------------------------------------------------
+
+function IndexedFileList({ files, onRemove }) {
+  if (!files.length) return null;
 
   return (
-    <div className={`status-card ${uploadState.status}`}>
-      <div className="status-title">
-        {icon}
-        <span>{uploadState.message}</span>
-      </div>
-      {uploadState.filename ? <p>{uploadState.filename}</p> : null}
-      <div className="stats-grid">
-        <div>
-          <strong>{uploadState.chunks || '-'}</strong>
-          <span>Chunks</span>
+    <div className="indexed-file-list">
+      <p className="indexed-file-list__label">Indexed documents</p>
+      {files.map((file) => (
+        <div key={file.filename} className="indexed-file-item">
+          <FileText size={14} />
+          <span className="indexed-file-item__name" title={file.filename}>
+            {file.filename}
+          </span>
+          <span className="indexed-file-item__chunks">{file.chunk_count}ch</span>
+          <button
+            type="button"
+            className="icon-button indexed-file-item__remove"
+            aria-label={`Remove ${file.filename}`}
+            onClick={() => onRemove(file.filename)}
+          >
+            <Trash2 size={14} />
+          </button>
         </div>
-      </div>
+      ))}
     </div>
   );
 }
 
-function MessageBubble({ filename, message, onOpenSources }) {
+// ---------------------------------------------------------------------------
+// MessageBubble
+// ---------------------------------------------------------------------------
+
+function MessageBubble({ indexedFiles, message, onOpenSources }) {
   const isUser = message.role === 'user';
 
   if (message.isGreeting) {
@@ -491,22 +536,24 @@ function MessageBubble({ filename, message, onOpenSources }) {
       <div className="avatar">
         {isUser ? <UserRound size={18} /> : <BrainCircuit size={18} />}
       </div>
-      <div className={isUser ? 'bubble' : `assistant-response ${message.isError ? 'bubble-error' : ''}`}>
+      <div
+        className={
+          isUser ? 'bubble' : `assistant-response ${message.isError ? 'bubble-error' : ''}`
+        }
+      >
         {!isUser ? (
           <div className="model-label">
             <Globe2 size={15} />
             <span>MODEL NAME CORE V4</span>
           </div>
         ) : null}
-
         <FormattedText text={message.content} />
-
         {!isUser && !message.isError ? (
           <div className="answer-meta">
-            {message.sources?.slice(0, 3).map((source, index) => (
-              <button type="button" key={`${source.page}-${index}`} onClick={onOpenSources}>
+            {dedupeSourceLabels(message.sources).map((label, index) => (
+              <button type="button" key={`${label}-${index}`} onClick={onOpenSources}>
                 <FileText size={14} />
-                {filename}
+                {label}
               </button>
             ))}
           </div>
@@ -516,20 +563,119 @@ function MessageBubble({ filename, message, onOpenSources }) {
   );
 }
 
+// ✅ CHANGED: shows only "Page N" — no file path exposed
+function dedupeSourceLabels(sources = []) {
+  const seen = new Set();
+  const labels = [];
+  for (const s of sources.slice(0, 6)) {
+    const label = `Page ${s.page}`;
+    if (!seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+    if (labels.length >= 3) break;
+  }
+  return labels;
+}
+
+// ---------------------------------------------------------------------------
+// SourcePanel
+// ---------------------------------------------------------------------------
+
+// ✅ CHANGED: title shows "Document" instead of the raw temp filepath
+function SourcePanel({ indexedFiles, isOpen, latestMessage, onClose }) {
+  const sources = latestMessage?.sources?.length
+    ? latestMessage.sources
+    : [{ page: '-', score: null, source: '' }];
+
+  return (
+    <aside className={`source-panel ${isOpen ? 'open' : ''}`} aria-label="Source analysis">
+      <div className="source-header">
+        <div>
+          <span>SOURCE ANALYSIS</span>
+          <h2>Retrieved Context</h2>
+        </div>
+        <button
+          className="icon-button"
+          type="button"
+          onClick={onClose}
+          aria-label="Close source analysis"
+        >
+          <X size={18} />
+        </button>
+      </div>
+
+      <div className="source-list">
+        {sources.slice(0, 4).map((source, index) => {
+          const relevance = getRelevance(source, index);
+
+          return (
+            <article className="source-card" key={`${source.page}-${index}`}>
+              <div className="source-card-top">
+                <div className="doc-title">
+                  <FileText size={18} />
+                  <strong>Document</strong>
+                </div>
+                <span
+                  className={`relevance-badge ${
+                    relevance >= 80 ? 'high' : relevance >= 60 ? 'medium' : 'low'
+                  }`}
+                >
+                  Relevance: {relevance}%
+                </span>
+              </div>
+              <p className="source-page-label">Page {source.page}</p>
+              <p>{makeExcerpt(latestMessage?.content)}</p>
+              <a href="#source-view">VIEW FULL DOC</a>
+            </article>
+          );
+        })}
+      </div>
+
+      <div className="retrieval-card">
+        <div className="retrieval-title">
+          <ShieldCheck size={18} />
+          <span>Retrieval Status</span>
+        </div>
+        <div className="mini-chart" aria-hidden="true">
+          <span /><span /><span /><span /><span />
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+
 function createGreetingMessage(text) {
   return {
     id: crypto.randomUUID(),
     role: 'assistant',
     content:
       text ||
-      'Hello. I’m ready when you are. Upload a PDF, then ask for a summary, a focused fact, or a follow-up grounded in the document.',
+      "Hello. I'm ready when you are. Upload one or more PDFs, then ask for a summary, a focused fact, or a follow-up grounded in the documents.",
     isGreeting: true,
   };
 }
 
+function getRelevance(source, index) {
+  if (typeof source.score === 'number') {
+    return Math.max(48, Math.min(96, Math.round(96 - source.score * 12)));
+  }
+  return Math.max(62, 94 - index * 8);
+}
+
+function makeExcerpt(content) {
+  const clean = String(content || 'Retrieved context will appear here after the first grounded response.')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length > 148 ? `${clean.slice(0, 148)}...` : clean;
+}
+
 function FormattedText({ text }) {
   const lines = String(text || '').split('\n');
-
   return (
     <div className="formatted-text">
       {lines.map((line, index) => (
@@ -546,105 +692,27 @@ function formatInline(text) {
   let match;
 
   while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-
+    if (match.index > lastIndex) parts.push(text.slice(lastIndex, match.index));
     const token = match[0];
     if (token.startsWith('**')) {
       parts.push(<strong key={`${token}-${match.index}`}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith('[')) {
-      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      const lm = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       parts.push(
-        <a key={`${token}-${match.index}`} href={linkMatch?.[2] || '#'} target="_blank" rel="noreferrer">
-          <em>{linkMatch?.[1] || token}</em>
+        <a key={`${token}-${match.index}`} href={lm?.[2] || '#'} target="_blank" rel="noreferrer">
+          <em>{lm?.[1] || token}</em>
         </a>,
       );
     } else {
-      parts.push(<span className="math-token" key={`${token}-${match.index}`}>{token}</span>);
+      parts.push(
+        <span className="math-token" key={`${token}-${match.index}`}>{token}</span>,
+      );
     }
-
     lastIndex = pattern.lastIndex;
   }
 
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-
+  if (lastIndex < text.length) parts.push(text.slice(lastIndex));
   return parts;
-}
-
-function SourcePanel({ filename, isOpen, latestMessage, onClose, uploadState }) {
-  const sources = latestMessage?.sources?.length ? latestMessage.sources : [{ page: '-', score: null }];
-
-  return (
-    <aside className={`source-panel ${isOpen ? 'open' : ''}`} aria-label="Source analysis">
-      <div className="source-header">
-        <div>
-          <span>SOURCE ANALYSIS</span>
-          <h2>Retrieved Context</h2>
-        </div>
-        <button className="icon-button" type="button" onClick={onClose} aria-label="Close source analysis">
-          <X size={18} />
-        </button>
-      </div>
-
-      <div className="source-list">
-        {sources.slice(0, 4).map((source, index) => {
-          const relevance = getRelevance(source, index);
-          return (
-            <article className="source-card" key={`${source.page}-${index}`}>
-              <div className="source-card-top">
-                <div className="doc-title">
-                  <FileText size={18} />
-                  <strong>{filename}</strong>
-                </div>
-                <span className={`relevance-badge ${relevance >= 80 ? 'high' : relevance >= 60 ? 'medium' : 'low'}`}>
-                  Relevance: {relevance}%
-                </span>
-              </div>
-              <p>
-                {makeExcerpt(latestMessage?.content, source.page)}
-              </p>
-              <a href="#source-view">VIEW FULL DOC</a>
-            </article>
-          );
-        })}
-      </div>
-
-      <div className="retrieval-card">
-        <div className="retrieval-title">
-          <ShieldCheck size={18} />
-          <span>Retrieval Status</span>
-        </div>
-        <div className="mini-chart" aria-hidden="true">
-          <span />
-          <span />
-          <span />
-          <span />
-          <span />
-        </div>
-        
-      </div>
-    </aside>
-  );
-}
-
-function getRelevance(source, index) {
-  if (typeof source.score === 'number') {
-    return Math.max(48, Math.min(96, Math.round(96 - source.score * 12)));
-  }
-
-  return Math.max(62, 94 - index * 8);
-}
-
-function makeExcerpt(content, page) {
-  const cleanContent = String(content || 'Retrieved context will appear here after the first grounded response.')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const excerpt = cleanContent.length > 148 ? `${cleanContent.slice(0, 148)}...` : cleanContent;
-
-  return excerpt;
 }
 
 createRoot(document.getElementById('root')).render(<App />);
