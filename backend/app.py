@@ -1,9 +1,13 @@
-from flask import Flask, g, request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
-from werkzeug.utils import secure_filename
 from logging.handlers import RotatingFileHandler
+from pydantic import BaseModel, Field
+import asyncio
 import logging
 import os
+import shutil
 import tempfile
 import time
 import uuid
@@ -26,7 +30,7 @@ from vector_store import (
 
 load_dotenv()
 
-app = Flask(__name__)
+app = FastAPI(title="RAG Backend", version="1.0.0")
 
 ALLOWED_EXTENSIONS = {"pdf"}
 LOG_FOLDER = "logs"
@@ -35,6 +39,10 @@ DEFAULT_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.4"))
 
 init_db()
 
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
 
 def setup_logging():
     os.makedirs(LOG_FOLDER, exist_ok=True)
@@ -55,59 +63,66 @@ def setup_logging():
     stream_handler.setFormatter(formatter)
     stream_handler.setLevel(logging.INFO)
 
-    app.logger.handlers.clear()
-    app.logger.addHandler(file_handler)
-    app.logger.addHandler(stream_handler)
-    app.logger.setLevel(logging.INFO)
-    app.logger.propagate = False
+    logger = logging.getLogger("rag")
+    logger.handlers.clear()
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    return logger
 
 
-setup_logging()
+logger = setup_logging()
 
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
 
 class LLMError(Exception):
     pass
 
 
-@app.before_request
-def start_timer():
-    g.start_time = time.perf_counter()
-    g.request_id = str(uuid.uuid4())
-    app.logger.info(
+# ---------------------------------------------------------------------------
+# Middleware
+# ---------------------------------------------------------------------------
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.getenv("FRONTEND_ORIGIN", "http://127.0.0.1:5173")],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.middleware("http")
+async def request_middleware(request: Request, call_next):
+    request_id = str(uuid.uuid4())
+    start_time = time.perf_counter()
+
+    request.state.request_id = request_id
+    request.state.start_time = start_time
+
+    logger.info(
         "request_started request_id=%s method=%s path=%s remote_addr=%s",
-        g.request_id,
+        request_id,
         request.method,
-        request.path,
-        request.remote_addr
+        request.url.path,
+        request.client.host if request.client else "unknown"
     )
 
+    response = await call_next(request)
 
-@app.after_request
-def add_response_time(response):
-    elapsed_ms = round((time.perf_counter() - g.start_time) * 1000, 2)
+    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
     response.headers["X-Response-Time-ms"] = str(elapsed_ms)
-    response.headers["X-Request-ID"] = g.request_id
-    response.headers["Access-Control-Allow-Origin"] = os.getenv(
-        "FRONTEND_ORIGIN",
-        "http://127.0.0.1:5173"
-    )
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+    response.headers["X-Request-ID"] = request_id
 
-    if response.is_json:
-        data = response.get_json(silent=True)
-
-        if isinstance(data, dict) and "response_time_ms" not in data:
-            data["response_time_ms"] = elapsed_ms
-            data["request_id"] = g.request_id
-            response.set_data(app.json.dumps(data))
-            response.content_type = "application/json"
-
-    app.logger.info(
+    logger.info(
         "request_finished request_id=%s method=%s path=%s status=%s response_time_ms=%s",
-        g.request_id,
+        request_id,
         request.method,
-        request.path,
+        request.url.path,
         response.status_code,
         elapsed_ms
     )
@@ -115,194 +130,60 @@ def add_response_time(response):
     return response
 
 
-def allowed_file(filename):
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+class ChatRequest(BaseModel):
+    message: str
+    session_id: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class ChatResponse(BaseModel):
+    session_id: str
+    answer: str
+    context_messages_used: list
+    sources: list
+    temperature_used: float
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    greeting: str
+
+
+class UploadResponse(BaseModel):
+    message: str
+    filename: str
+    stored_file: bool
+    total_chunks: int
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def allowed_file(filename: str) -> bool:
     return (
         "." in filename and
         filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
     )
 
 
-@app.route("/")
-def home():
-    return {
-        "message": "RAG Backend Running"
-    }
-
-
-@app.route("/upload", methods=["POST"])
-def upload_pdf():
-    filepath = None
+def parse_temperature(raw_value) -> float:
+    if raw_value is None:
+        return DEFAULT_TEMPERATURE
 
     try:
-        if "file" not in request.files:
-            return {
-                "error": "No file provided"
-            }, 400
+        temperature = float(raw_value)
+    except (TypeError, ValueError):
+        return DEFAULT_TEMPERATURE
 
-        file = request.files["file"]
-        original_filename = secure_filename(file.filename)
-
-        if file.filename == "":
-            return {
-                "error": "No file selected"
-            }, 400
-
-        if not allowed_file(file.filename):
-            return {
-                "error": "Only PDF files are allowed"
-            }, 400
-
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=f"_{uuid.uuid4()}_{original_filename}"
-        ) as temp_file:
-            filepath = temp_file.name
-
-        file.save(filepath)
-
-        documents = load_pdf(filepath)
-        chunks = split_documents(documents)
-        create_vector_store(chunks)
-
-        app.logger.info(
-            "pdf_processed request_id=%s filename=%s pages=%s chunks=%s stored_file=false",
-            g.request_id,
-            original_filename,
-            len(documents),
-            len(chunks)
-        )
-
-        return {
-            "message": "PDF uploaded and processed successfully",
-            "filename": original_filename,
-            "stored_file": False,
-            "total_chunks": len(chunks)
-        }, 200
-
-    except Exception as e:
-        app.logger.exception(
-            "pdf_upload_failed request_id=%s error=%s",
-            g.request_id,
-            str(e)
-        )
-
-        return {
-            "error": str(e)
-        }, 500
-
-    finally:
-        if filepath and os.path.exists(filepath):
-            os.remove(filepath)
+    return max(0.0, min(2.0, temperature))
 
 
-@app.route("/session", methods=["POST"])
-def start_session():
-    session_id = create_session()
-    app.logger.info(
-        "session_created request_id=%s session_id=%s",
-        g.request_id,
-        session_id
-    )
-
-    return {
-        "session_id": session_id,
-        "greeting": build_greeting_message()
-    }, 201
-
-
-@app.route("/chat", methods=["POST"])
-def chat():
-    try:
-        data = request.get_json(silent=True) or {}
-        message = data.get("message", "")
-        session_id = data.get("session_id")
-        temperature = parse_temperature(data.get("temperature"))
-
-        is_valid, error = validate_user_input(message)
-        if not is_valid:
-            return {
-                "error": error
-            }, 400
-
-        if not session_id:
-            session_id = create_session()
-            app.logger.info(
-                "session_created_for_chat request_id=%s session_id=%s",
-                g.request_id,
-                session_id
-            )
-        elif not session_exists(session_id):
-            app.logger.warning(
-                "invalid_session request_id=%s session_id=%s",
-                g.request_id,
-                session_id
-            )
-            return {
-                "error": "Invalid session_id"
-            }, 400
-
-        previous_messages = get_recent_messages(session_id, limit=3)
-
-        if is_document_summary_question(message):
-            retrieved_chunks = retrieve_document_context()
-            answer_mode = "document_summary"
-        else:
-            retrieved_chunks = retrieve_relevant_chunks(message)
-            answer_mode = "focused_answer"
-
-        app.logger.info(
-            "chat_retrieval_completed request_id=%s session_id=%s mode=%s context_messages=%s sources=%s temperature=%s",
-            g.request_id,
-            session_id,
-            answer_mode,
-            len(previous_messages),
-            len(retrieved_chunks),
-            temperature
-        )
-
-        answer = generate_answer(
-            message,
-            previous_messages,
-            retrieved_chunks,
-            answer_mode,
-            temperature
-        )
-        answer = apply_output_guardrails(answer)
-
-        add_message(session_id, "user", message)
-        add_message(session_id, "assistant", answer)
-
-        return {
-            "session_id": session_id,
-            "answer": answer,
-            "context_messages_used": previous_messages,
-            "sources": format_sources(retrieved_chunks),
-            "temperature_used": temperature
-        }, 200
-
-    except LLMError as e:
-        app.logger.exception(
-            "chat_llm_failed request_id=%s error=%s",
-            g.request_id,
-            str(e)
-        )
-        return {
-            "error": "LLM API failed",
-            "details": str(e)
-        }, 502
-
-    except Exception as e:
-        app.logger.exception(
-            "chat_failed request_id=%s error=%s",
-            g.request_id,
-            str(e)
-        )
-        return {
-            "error": str(e)
-        }, 500
-
-
-def is_document_summary_question(message):
+def is_document_summary_question(message: str) -> bool:
     lowered_message = message.lower()
     summary_phrases = [
         "summarize",
@@ -320,26 +201,14 @@ def is_document_summary_question(message):
     return any(phrase in lowered_message for phrase in summary_phrases)
 
 
-def build_greeting_message():
+def build_greeting_message() -> str:
     return (
         "Hello. I'm ready when you are. Upload a PDF, then ask for a summary, "
         "a focused fact, or a follow-up grounded in the document."
     )
 
 
-def parse_temperature(raw_value):
-    if raw_value is None or raw_value == "":
-        return DEFAULT_TEMPERATURE
-
-    try:
-        temperature = float(raw_value)
-    except (TypeError, ValueError):
-        return DEFAULT_TEMPERATURE
-
-    return max(0.0, min(2.0, temperature))
-
-
-def format_sources(chunks, limit=12):
+def format_sources(chunks: list, limit: int = 12) -> list:
     sources = []
     seen_pages = set()
 
@@ -363,30 +232,7 @@ def format_sources(chunks, limit=12):
     return sources
 
 
-def generate_answer(
-    question,
-    previous_messages,
-    retrieved_chunks,
-    answer_mode="focused_answer",
-    temperature=DEFAULT_TEMPERATURE
-):
-    if not retrieved_chunks:
-        return "I could not find relevant information in the uploaded PDF."
-
-    context = build_context(previous_messages, retrieved_chunks)
-    llm_answer = generate_llm_answer(question, context, answer_mode, temperature)
-
-    if llm_answer:
-        return llm_answer
-
-    return (
-        "Based on the uploaded PDF, the most relevant information I found is:\n\n"
-        f"{retrieved_chunks[0]['text']}\n\n"
-        f"Source: page {retrieved_chunks[0]['page']}."
-    )
-
-
-def build_context(previous_messages, retrieved_chunks):
+def build_context(previous_messages: list, retrieved_chunks: list) -> str:
     context_lines = []
 
     if previous_messages:
@@ -401,13 +247,17 @@ def build_context(previous_messages, retrieved_chunks):
     return "\n".join(context_lines)
 
 
+# ---------------------------------------------------------------------------
+# LLM functions
+# ---------------------------------------------------------------------------
+
 def generate_groq_answer(
-    question,
-    context,
-    answer_mode="focused_answer",
-    temperature=DEFAULT_TEMPERATURE,
-    api_key=None
-):
+    question: str,
+    context: str,
+    answer_mode: str = "focused_answer",
+    temperature: float = DEFAULT_TEMPERATURE,
+    api_key: str = None
+) -> str:
     from langchain_groq import ChatGroq
     from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -455,12 +305,12 @@ def generate_groq_answer(
 
 
 def generate_gemini_answer(
-    question,
-    context,
-    answer_mode="focused_answer",
-    temperature=DEFAULT_TEMPERATURE,
-    api_key=None
-):
+    question: str,
+    context: str,
+    answer_mode: str = "focused_answer",
+    temperature: float = DEFAULT_TEMPERATURE,
+    api_key: str = None
+) -> str:
     from google import genai
     from google.genai import types
 
@@ -505,11 +355,11 @@ def generate_gemini_answer(
 
 
 def generate_llm_answer(
-    question,
-    context,
-    answer_mode="focused_answer",
-    temperature=DEFAULT_TEMPERATURE
-):
+    question: str,
+    context: str,
+    answer_mode: str = "focused_answer",
+    temperature: float = DEFAULT_TEMPERATURE
+) -> str:
     groq_key = os.getenv("GROQ_API_KEY")
     gemini_key = os.getenv("GEMINI_API_KEY")
 
@@ -522,5 +372,207 @@ def generate_llm_answer(
     raise LLMError("No LLM API key configured. Set GROQ_API_KEY or GEMINI_API_KEY in your .env file.")
 
 
+def generate_answer(
+    question: str,
+    previous_messages: list,
+    retrieved_chunks: list,
+    answer_mode: str = "focused_answer",
+    temperature: float = DEFAULT_TEMPERATURE
+) -> str:
+    if not retrieved_chunks:
+        return "I could not find relevant information in the uploaded PDF."
+
+    context = build_context(previous_messages, retrieved_chunks)
+    llm_answer = generate_llm_answer(question, context, answer_mode, temperature)
+
+    if llm_answer:
+        return llm_answer
+
+    return (
+        "Based on the uploaded PDF, the most relevant information I found is:\n\n"
+        f"{retrieved_chunks[0]['text']}\n\n"
+        f"Source: page {retrieved_chunks[0]['page']}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+async def home():
+    return {"message": "RAG Backend Running"}
+
+
+@app.post("/upload", response_model=UploadResponse)
+async def upload_pdf(request: Request, file: UploadFile = File(...)):
+    filepath = None
+    request_id = getattr(request.state, "request_id", "unknown")
+
+    try:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="No file selected")
+
+        if not allowed_file(file.filename):
+            raise HTTPException(status_code=400, detail="Only PDF files are allowed")
+
+        original_filename = file.filename.replace("/", "_").replace("\\", "_")
+        suffix = f"_{uuid.uuid4()}_{original_filename}"
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+            filepath = temp_file.name
+
+        with open(filepath, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+
+        # Run blocking PDF processing in thread pool to avoid blocking the event loop
+        loop = asyncio.get_event_loop()
+        documents = await loop.run_in_executor(None, load_pdf, filepath)
+        chunks = await loop.run_in_executor(None, split_documents, documents)
+        await loop.run_in_executor(None, create_vector_store, chunks)
+
+        logger.info(
+            "pdf_processed request_id=%s filename=%s pages=%s chunks=%s stored_file=false",
+            request_id,
+            original_filename,
+            len(documents),
+            len(chunks)
+        )
+
+        return UploadResponse(
+            message="PDF uploaded and processed successfully",
+            filename=original_filename,
+            stored_file=False,
+            total_chunks=len(chunks)
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        logger.exception(
+            "pdf_upload_failed request_id=%s error=%s",
+            request_id,
+            str(e)
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        if filepath and os.path.exists(filepath):
+            os.remove(filepath)
+
+
+@app.post("/session", response_model=SessionResponse, status_code=201)
+async def start_session(request: Request):
+    request_id = getattr(request.state, "request_id", "unknown")
+    session_id = create_session()
+
+    logger.info(
+        "session_created request_id=%s session_id=%s",
+        request_id,
+        session_id
+    )
+
+    return SessionResponse(
+        session_id=session_id,
+        greeting=build_greeting_message()
+    )
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(body: ChatRequest, request: Request):
+    request_id = getattr(request.state, "request_id", "unknown")
+
+    try:
+        message = body.message
+        session_id = body.session_id
+        temperature = parse_temperature(body.temperature)
+
+        is_valid, error = validate_user_input(message)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=error)
+
+        if not session_id:
+            session_id = create_session()
+            logger.info(
+                "session_created_for_chat request_id=%s session_id=%s",
+                request_id,
+                session_id
+            )
+        elif not session_exists(session_id):
+            logger.warning(
+                "invalid_session request_id=%s session_id=%s",
+                request_id,
+                session_id
+            )
+            raise HTTPException(status_code=400, detail="Invalid session_id")
+
+        previous_messages = get_recent_messages(session_id, limit=3)
+
+        if is_document_summary_question(message):
+            retrieved_chunks = retrieve_document_context()
+            answer_mode = "document_summary"
+        else:
+            retrieved_chunks = retrieve_relevant_chunks(message)
+            answer_mode = "focused_answer"
+
+        logger.info(
+            "chat_retrieval_completed request_id=%s session_id=%s mode=%s context_messages=%s sources=%s temperature=%s",
+            request_id,
+            session_id,
+            answer_mode,
+            len(previous_messages),
+            len(retrieved_chunks),
+            temperature
+        )
+
+        # Run blocking LLM call in thread pool
+        loop = asyncio.get_event_loop()
+        answer = await loop.run_in_executor(
+            None,
+            generate_answer,
+            message,
+            previous_messages,
+            retrieved_chunks,
+            answer_mode,
+            temperature
+        )
+        answer = apply_output_guardrails(answer)
+
+        add_message(session_id, "user", message)
+        add_message(session_id, "assistant", answer)
+
+        return ChatResponse(
+            session_id=session_id,
+            answer=answer,
+            context_messages_used=previous_messages,
+            sources=format_sources(retrieved_chunks),
+            temperature_used=temperature
+        )
+
+    except HTTPException:
+        raise
+
+    except LLMError as e:
+        logger.exception(
+            "chat_llm_failed request_id=%s error=%s",
+            request_id,
+            str(e)
+        )
+        return JSONResponse(
+            status_code=502,
+            content={"error": "LLM API failed", "details": str(e)}
+        )
+
+    except Exception as e:
+        logger.exception(
+            "chat_failed request_id=%s error=%s",
+            request_id,
+            str(e)
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
