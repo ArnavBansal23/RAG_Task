@@ -1,3 +1,4 @@
+# app.py
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -18,19 +19,23 @@ from memory import (
     create_session,
     get_recent_messages,
     init_db,
-    session_exists
+    session_exists,
 )
 from vector_store import (
-    create_vector_store,
+    add_to_vector_store,
+    clear_vector_store,
+    get_indexed_files,
+    is_file_indexed,
     load_pdf,
+    remove_from_vector_store,
     retrieve_document_context,
     retrieve_relevant_chunks,
-    split_documents
+    split_documents,
 )
 
 load_dotenv()
 
-app = FastAPI(title="RAG Backend", version="1.0.0")
+app = FastAPI(title="RAG Backend", version="2.0.0")
 
 ALLOWED_EXTENSIONS = {"pdf"}
 LOG_FOLDER = "logs"
@@ -52,9 +57,7 @@ def setup_logging():
     )
 
     file_handler = RotatingFileHandler(
-        LOG_FILE,
-        maxBytes=1_000_000,
-        backupCount=3
+        LOG_FILE, maxBytes=1_000_000, backupCount=3
     )
     file_handler.setFormatter(formatter)
     file_handler.setLevel(logging.INFO)
@@ -91,7 +94,7 @@ class LLMError(Exception):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.getenv("FRONTEND_ORIGIN", "http://127.0.0.1:5173")],
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
 
@@ -109,7 +112,7 @@ async def request_middleware(request: Request, call_next):
         request_id,
         request.method,
         request.url.path,
-        request.client.host if request.client else "unknown"
+        request.client.host if request.client else "unknown",
     )
 
     response = await call_next(request)
@@ -124,7 +127,7 @@ async def request_middleware(request: Request, call_next):
         request.method,
         request.url.path,
         response.status_code,
-        elapsed_ms
+        elapsed_ms,
     )
 
     return response
@@ -138,6 +141,8 @@ class ChatRequest(BaseModel):
     message: str
     session_id: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    # Optional: scope the query to specific uploaded filenames
+    file_filter: list[str] | None = None
 
 
 class ChatResponse(BaseModel):
@@ -158,6 +163,25 @@ class UploadResponse(BaseModel):
     filename: str
     stored_file: bool
     total_chunks: int
+    indexed_files: list  # full list of all currently indexed files
+
+
+class IndexedFileRecord(BaseModel):
+    filename: str
+    chunk_count: int
+    uploaded_at: str
+
+
+class DocumentsResponse(BaseModel):
+    indexed_files: list[IndexedFileRecord]
+    total_files: int
+
+
+class DeleteDocumentResponse(BaseModel):
+    message: str
+    filename: str
+    chunks_removed: int
+    indexed_files: list  # updated list after deletion
 
 
 # ---------------------------------------------------------------------------
@@ -166,25 +190,23 @@ class UploadResponse(BaseModel):
 
 def allowed_file(filename: str) -> bool:
     return (
-        "." in filename and
-        filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
     )
 
 
 def parse_temperature(raw_value) -> float:
     if raw_value is None:
         return DEFAULT_TEMPERATURE
-
     try:
         temperature = float(raw_value)
     except (TypeError, ValueError):
         return DEFAULT_TEMPERATURE
-
     return max(0.0, min(2.0, temperature))
 
 
 def is_document_summary_question(message: str) -> bool:
-    lowered_message = message.lower()
+    lowered = message.lower()
     summary_phrases = [
         "summarize",
         "summary",
@@ -195,36 +217,33 @@ def is_document_summary_question(message: str) -> bool:
         "main idea",
         "entire paper",
         "whole paper",
-        "all the content"
+        "all the content",
     ]
-
-    return any(phrase in lowered_message for phrase in summary_phrases)
+    return any(phrase in lowered for phrase in summary_phrases)
 
 
 def build_greeting_message() -> str:
     return (
-        "Hello. I'm ready when you are. Upload a PDF, then ask for a summary, "
-        "a focused fact, or a follow-up grounded in the document."
+        "Hello. I'm ready when you are. Upload one or more PDFs, then ask "
+        "for a summary, a focused fact, or a follow-up grounded in the documents."
     )
 
 
 def format_sources(chunks: list, limit: int = 12) -> list:
     sources = []
-    seen_pages = set()
+    seen = set()
 
     for chunk in chunks:
-        page = chunk["page"]
-
-        if page in seen_pages:
+        key = (chunk.get("source", ""), chunk["page"])
+        if key in seen:
             continue
 
-        source = {"page": page}
-
+        source = {"page": chunk["page"], "source": chunk.get("source", "")}
         if chunk["score"] is not None:
             source["score"] = chunk["score"]
 
         sources.append(source)
-        seen_pages.add(page)
+        seen.add(key)
 
         if len(sources) >= limit:
             break
@@ -233,22 +252,22 @@ def format_sources(chunks: list, limit: int = 12) -> list:
 
 
 def build_context(previous_messages: list, retrieved_chunks: list) -> str:
-    context_lines = []
+    lines = []
 
     if previous_messages:
-        context_lines.append("Recent conversation:")
-        for message in previous_messages:
-            context_lines.append(f"{message['role']}: {message['content']}")
+        lines.append("Recent conversation:")
+        for msg in previous_messages:
+            lines.append(f"{msg['role']}: {msg['content']}")
 
-    context_lines.append("Relevant PDF content:")
+    lines.append("Relevant PDF content:")
     for chunk in retrieved_chunks:
-        context_lines.append(f"Page {chunk['page']}: {chunk['text']}")
+        lines.append(f"[Page {chunk['page']}]: {chunk['text']}")
 
-    return "\n".join(context_lines)
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
-# LLM functions
+# LLM functions  (unchanged from v1)
 # ---------------------------------------------------------------------------
 
 def generate_groq_answer(
@@ -256,7 +275,7 @@ def generate_groq_answer(
     context: str,
     answer_mode: str = "focused_answer",
     temperature: float = DEFAULT_TEMPERATURE,
-    api_key: str = None
+    api_key: str = None,
 ) -> str:
     from langchain_groq import ChatGroq
     from langchain_core.messages import SystemMessage, HumanMessage
@@ -279,10 +298,10 @@ def generate_groq_answer(
     system_prompt = (
         "You are a careful PDF RAG assistant. Use only the provided PDF "
         "context and recent conversation as evidence. Give a direct, useful "
-        "answer in your own words. Include page numbers for specific claims "
-        "when the context provides them. If the context does not support an "
-        "answer at all, say that the uploaded PDF context does not contain "
-        "enough information.\n\n"
+        "answer in your own words. Include the source filename and page number "
+        "for specific claims when the context provides them. If the context "
+        "does not support an answer at all, say that the uploaded PDF context "
+        "does not contain enough information.\n\n"
         f"{task_instruction}"
     )
 
@@ -299,7 +318,6 @@ def generate_groq_answer(
             HumanMessage(content=human_prompt),
         ])
         return response.content
-
     except Exception as e:
         raise LLMError(str(e)) from e
 
@@ -309,7 +327,7 @@ def generate_gemini_answer(
     context: str,
     answer_mode: str = "focused_answer",
     temperature: float = DEFAULT_TEMPERATURE,
-    api_key: str = None
+    api_key: str = None,
 ) -> str:
     from google import genai
     from google.genai import types
@@ -332,10 +350,10 @@ def generate_gemini_answer(
     prompt = (
         "You are a careful PDF RAG assistant. Use only the provided PDF "
         "context and recent conversation as evidence. Give a direct, useful "
-        "answer in your own words. Include page numbers for specific claims "
-        "when the context provides them. If the context does not support an "
-        "answer at all, say that the uploaded PDF context does not contain "
-        "enough information.\n\n"
+        "answer in your own words. Include the source filename and page number "
+        "for specific claims when the context provides them. If the context "
+        "does not support an answer at all, say that the uploaded PDF context "
+        "does not contain enough information.\n\n"
         f"{task_instruction}\n\n"
         f"Context:\n{context}\n\n"
         f"Question: {question}"
@@ -346,10 +364,9 @@ def generate_gemini_answer(
         response = client.models.generate_content(
             model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=temperature)
+            config=types.GenerateContentConfig(temperature=temperature),
         )
         return response.text
-
     except Exception as e:
         raise LLMError(str(e)) from e
 
@@ -358,18 +375,19 @@ def generate_llm_answer(
     question: str,
     context: str,
     answer_mode: str = "focused_answer",
-    temperature: float = DEFAULT_TEMPERATURE
+    temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
     groq_key = os.getenv("GROQ_API_KEY")
     gemini_key = os.getenv("GEMINI_API_KEY")
 
     if groq_key:
         return generate_groq_answer(question, context, answer_mode, temperature, groq_key)
-
     if gemini_key:
         return generate_gemini_answer(question, context, answer_mode, temperature, gemini_key)
 
-    raise LLMError("No LLM API key configured. Set GROQ_API_KEY or GEMINI_API_KEY in your .env file.")
+    raise LLMError(
+        "No LLM API key configured. Set GROQ_API_KEY or GEMINI_API_KEY in your .env file."
+    )
 
 
 def generate_answer(
@@ -377,10 +395,10 @@ def generate_answer(
     previous_messages: list,
     retrieved_chunks: list,
     answer_mode: str = "focused_answer",
-    temperature: float = DEFAULT_TEMPERATURE
+    temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
     if not retrieved_chunks:
-        return "I could not find relevant information in the uploaded PDF."
+        return "I could not find relevant information in the uploaded PDFs."
 
     context = build_context(previous_messages, retrieved_chunks)
     llm_answer = generate_llm_answer(question, context, answer_mode, temperature)
@@ -389,7 +407,7 @@ def generate_answer(
         return llm_answer
 
     return (
-        "Based on the uploaded PDF, the most relevant information I found is:\n\n"
+        "Based on the uploaded PDFs, the most relevant information I found is:\n\n"
         f"{retrieved_chunks[0]['text']}\n\n"
         f"Source: page {retrieved_chunks[0]['page']}."
     )
@@ -403,6 +421,75 @@ def generate_answer(
 async def home():
     return {"message": "RAG Backend Running"}
 
+
+# ── Documents ────────────────────────────────────────────────────────────────
+
+@app.get("/documents", response_model=DocumentsResponse)
+async def list_documents():
+    """Return all currently indexed PDF files."""
+    files = get_indexed_files()
+    return DocumentsResponse(
+        indexed_files=files,
+        total_files=len(files),
+    )
+
+
+@app.delete("/documents/{filename}", response_model=DeleteDocumentResponse)
+async def delete_document(filename: str, request: Request):
+    """Remove a single PDF's chunks from the vector store."""
+    request_id = getattr(request.state, "request_id", "unknown")
+
+    if not is_file_indexed(filename):
+        raise HTTPException(
+            status_code=404,
+            detail=f"'{filename}' is not in the index",
+        )
+
+    try:
+        loop = asyncio.get_event_loop()
+        chunks_removed = await loop.run_in_executor(
+            None, remove_from_vector_store, filename
+        )
+
+        logger.info(
+            "document_deleted request_id=%s filename=%s chunks_removed=%s",
+            request_id,
+            filename,
+            chunks_removed,
+        )
+
+        return DeleteDocumentResponse(
+            message=f"'{filename}' removed from the index",
+            filename=filename,
+            chunks_removed=chunks_removed,
+            indexed_files=get_indexed_files(),
+        )
+
+    except Exception as e:
+        logger.exception(
+            "document_delete_failed request_id=%s filename=%s error=%s",
+            request_id,
+            filename,
+            str(e),
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/documents", status_code=200)
+async def clear_all_documents(request: Request):
+    """Wipe the entire vector store and registry (full reset)."""
+    request_id = getattr(request.state, "request_id", "unknown")
+    try:
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, clear_vector_store)
+        logger.info("vector_store_cleared request_id=%s", request_id)
+        return {"message": "All documents cleared"}
+    except Exception as e:
+        logger.exception("clear_failed request_id=%s error=%s", request_id, str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ── Upload ────────────────────────────────────────────────────────────────────
 
 @app.post("/upload", response_model=UploadResponse)
 async def upload_pdf(request: Request, file: UploadFile = File(...)):
@@ -419,31 +506,35 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         original_filename = file.filename.replace("/", "_").replace("\\", "_")
         suffix = f"_{uuid.uuid4()}_{original_filename}"
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-            filepath = temp_file.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            filepath = tmp.name
 
         with open(filepath, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
-        # Run blocking PDF processing in thread pool to avoid blocking the event loop
         loop = asyncio.get_event_loop()
         documents = await loop.run_in_executor(None, load_pdf, filepath)
         chunks = await loop.run_in_executor(None, split_documents, documents)
-        await loop.run_in_executor(None, create_vector_store, chunks)
+
+        # Append to (or create) the vector store — never wipe
+        await loop.run_in_executor(
+            None, add_to_vector_store, chunks, original_filename
+        )
 
         logger.info(
-            "pdf_processed request_id=%s filename=%s pages=%s chunks=%s stored_file=false",
+            "pdf_processed request_id=%s filename=%s pages=%s chunks=%s",
             request_id,
             original_filename,
             len(documents),
-            len(chunks)
+            len(chunks),
         )
 
         return UploadResponse(
-            message="PDF uploaded and processed successfully",
+            message="PDF uploaded and indexed successfully",
             filename=original_filename,
             stored_file=False,
-            total_chunks=len(chunks)
+            total_chunks=len(chunks),
+            indexed_files=get_indexed_files(),
         )
 
     except HTTPException:
@@ -451,9 +542,7 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
 
     except Exception as e:
         logger.exception(
-            "pdf_upload_failed request_id=%s error=%s",
-            request_id,
-            str(e)
+            "pdf_upload_failed request_id=%s error=%s", request_id, str(e)
         )
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -462,22 +551,24 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
             os.remove(filepath)
 
 
+# ── Session ───────────────────────────────────────────────────────────────────
+
 @app.post("/session", response_model=SessionResponse, status_code=201)
 async def start_session(request: Request):
     request_id = getattr(request.state, "request_id", "unknown")
     session_id = create_session()
 
     logger.info(
-        "session_created request_id=%s session_id=%s",
-        request_id,
-        session_id
+        "session_created request_id=%s session_id=%s", request_id, session_id
     )
 
     return SessionResponse(
         session_id=session_id,
-        greeting=build_greeting_message()
+        greeting=build_greeting_message(),
     )
 
+
+# ── Chat ──────────────────────────────────────────────────────────────────────
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, request: Request):
@@ -487,6 +578,7 @@ async def chat(body: ChatRequest, request: Request):
         message = body.message
         session_id = body.session_id
         temperature = parse_temperature(body.temperature)
+        file_filter = body.file_filter  # may be None → search all docs
 
         is_valid, error = validate_user_input(message)
         if not is_valid:
@@ -497,36 +589,39 @@ async def chat(body: ChatRequest, request: Request):
             logger.info(
                 "session_created_for_chat request_id=%s session_id=%s",
                 request_id,
-                session_id
+                session_id,
             )
         elif not session_exists(session_id):
             logger.warning(
                 "invalid_session request_id=%s session_id=%s",
                 request_id,
-                session_id
+                session_id,
             )
             raise HTTPException(status_code=400, detail="Invalid session_id")
 
         previous_messages = get_recent_messages(session_id, limit=3)
 
         if is_document_summary_question(message):
-            retrieved_chunks = retrieve_document_context()
+            retrieved_chunks = retrieve_document_context(file_filter=file_filter)
             answer_mode = "document_summary"
         else:
-            retrieved_chunks = retrieve_relevant_chunks(message)
+            retrieved_chunks = retrieve_relevant_chunks(
+                message, file_filter=file_filter
+            )
             answer_mode = "focused_answer"
 
         logger.info(
-            "chat_retrieval_completed request_id=%s session_id=%s mode=%s context_messages=%s sources=%s temperature=%s",
+            "chat_retrieval_completed request_id=%s session_id=%s mode=%s "
+            "context_messages=%s sources=%s temperature=%s file_filter=%s",
             request_id,
             session_id,
             answer_mode,
             len(previous_messages),
             len(retrieved_chunks),
-            temperature
+            temperature,
+            file_filter,
         )
 
-        # Run blocking LLM call in thread pool
         loop = asyncio.get_event_loop()
         answer = await loop.run_in_executor(
             None,
@@ -535,7 +630,7 @@ async def chat(body: ChatRequest, request: Request):
             previous_messages,
             retrieved_chunks,
             answer_mode,
-            temperature
+            temperature,
         )
         answer = apply_output_guardrails(answer)
 
@@ -547,7 +642,7 @@ async def chat(body: ChatRequest, request: Request):
             answer=answer,
             context_messages_used=previous_messages,
             sources=format_sources(retrieved_chunks),
-            temperature_used=temperature
+            temperature_used=temperature,
         )
 
     except HTTPException:
@@ -555,20 +650,16 @@ async def chat(body: ChatRequest, request: Request):
 
     except LLMError as e:
         logger.exception(
-            "chat_llm_failed request_id=%s error=%s",
-            request_id,
-            str(e)
+            "chat_llm_failed request_id=%s error=%s", request_id, str(e)
         )
         return JSONResponse(
             status_code=502,
-            content={"error": "LLM API failed", "details": str(e)}
+            content={"error": "LLM API failed", "details": str(e)},
         )
 
     except Exception as e:
         logger.exception(
-            "chat_failed request_id=%s error=%s",
-            request_id,
-            str(e)
+            "chat_failed request_id=%s error=%s", request_id, str(e)
         )
         raise HTTPException(status_code=500, detail=str(e))
 
